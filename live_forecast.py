@@ -1,17 +1,19 @@
 import time
+import gc
+import json
+
 from copy import deepcopy
 from threading import Lock
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-import json
 from pathlib import Path
-from functools import lru_cache
 
 import joblib
 import numpy as np
 import pandas as pd
 import requests
+
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from threadpoolctl import threadpool_limits
 
 from common_forecast import (
     CITIES,
@@ -26,17 +28,19 @@ from common_forecast import (
 from forecast_features import add_extra_features
 
 
+# ==========================================
+# SYSTEM CONFIGURATION
+# ==========================================
+
 BASE_DIR = Path(__file__).resolve().parent
 
-MODEL_DIR = (
-    BASE_DIR / "models_forecast_optimized"
-)
+MODEL_DIR = BASE_DIR / "models_forecast_optimized"
 
-API_URL = (
-    "https://api.open-meteo.com/v1/forecast"
-)
+API_URL = "https://api.open-meteo.com/v1/forecast"
 
 TIMEZONE = "Asia/Manila"
+
+
 # ==========================================
 # FORECAST CACHE CONFIGURATION
 # ==========================================
@@ -46,6 +50,8 @@ FORECAST_CACHE = {}
 CACHE_DURATION = 300
 
 CACHE_LOCK = Lock()
+
+PREDICTION_LOCK = Lock()
 
 CITY_LOCKS = {
     city: Lock()
@@ -57,13 +63,9 @@ CITY_LOCKS = {
 # 1. LOAD FORECAST MODELS
 # ==========================================
 
-@lru_cache(maxsize=5)
 def load_model(horizon):
 
-    path = (
-        MODEL_DIR /
-        f"forecast_{horizon}h.joblib"
-    )
+    path = MODEL_DIR / f"forecast_{horizon}h.joblib"
 
     if not path.exists():
 
@@ -71,7 +73,27 @@ def load_model(horizon):
             f"Missing model: {path}"
         )
 
-    return joblib.load(path)
+    print(
+        f"[MODEL] Loading {horizon}h model",
+        flush=True
+    )
+
+    bundle = joblib.load(path)
+
+    model = bundle["model"]
+
+    # Reduce parallel CPU and memory usage.
+
+    if hasattr(model, "n_jobs"):
+
+        model.n_jobs = 1
+
+    print(
+        f"[MODEL] Loaded {horizon}h model",
+        flush=True
+    )
+
+    return bundle
 
 
 # ==========================================
@@ -101,8 +123,6 @@ def get_weather_history(city):
         "temperature_unit": "celsius"
     }
 
-    # Automatic API connection retries
-
     retry_strategy = Retry(
         total=1,
         connect=1,
@@ -115,13 +135,21 @@ def get_weather_history(city):
         respect_retry_after_header=False
     )
 
+    print(
+        f"[API] Downloading weather history: {city}",
+        flush=True
+    )
+
     with requests.Session() as session:
 
         adapter = HTTPAdapter(
             max_retries=retry_strategy
         )
 
-        session.mount("https://", adapter)
+        session.mount(
+            "https://",
+            adapter
+        )
 
         response = session.get(
             API_URL,
@@ -139,9 +167,13 @@ def get_weather_history(city):
             "Weather API returned no hourly data."
         )
 
-    df = pd.DataFrame(data["hourly"])
+    df = pd.DataFrame(
+        data["hourly"]
+    )
 
-    df["time"] = pd.to_datetime(df["time"])
+    df["time"] = pd.to_datetime(
+        df["time"]
+    )
 
     now = (
         pd.Timestamp.now(tz=TIMEZONE)
@@ -150,7 +182,7 @@ def get_weather_history(city):
 
     current_hour = now.floor("h")
 
-    # Exclude future weather values
+    # Exclude future weather values.
 
     df = df[
         df["time"] <= current_hour
@@ -188,18 +220,25 @@ def get_weather_history(city):
             "are required."
         )
 
+    print(
+        f"[API SUCCESS] {len(df)} hourly records",
+        flush=True
+    )
+
     return df.reset_index()
 
 
 # ==========================================
-# 3. GENERATE ORIGINAL FEATURES
+# 3. GENERATE FORECAST FEATURES
 # ==========================================
 
 def generate_features(df, city):
 
     df = df.copy()
 
-    df["time"] = pd.to_datetime(df["time"])
+    df["time"] = pd.to_datetime(
+        df["time"]
+    )
 
     df = df.sort_values("time")
 
@@ -229,7 +268,7 @@ def generate_features(df, city):
 
     df["longitude"] = longitude
 
-    # Historical lag features
+    # Historical lag features.
 
     for feature in BASE_FEATURES:
 
@@ -239,7 +278,7 @@ def generate_features(df, city):
                 f"{feature}_lag_{lag}h"
             ] = df[feature].shift(lag)
 
-    # Weather changes
+    # Weather changes.
 
     for feature in TREND_FEATURES:
 
@@ -252,7 +291,7 @@ def generate_features(df, city):
                 - df[feature].shift(lag)
             )
 
-    # Rolling averages
+    # Rolling averages.
 
     for feature in TREND_FEATURES:
 
@@ -265,14 +304,15 @@ def generate_features(df, city):
                 min_periods=window
             ).mean()
 
-    # Expanded forecasting features
+    # Expanded forecasting features.
 
     df = add_extra_features(df)
 
     return df.sort_values("time")
 
+
 # ==========================================
-# LOAD HISTORICAL TEST PERFORMANCE
+# 4. HISTORICAL TEST PERFORMANCE
 # ==========================================
 
 def get_test_performance(horizon):
@@ -280,6 +320,7 @@ def get_test_performance(horizon):
     path = MODEL_DIR / "final_test_metrics.json"
 
     if not path.exists():
+
         return None
 
     try:
@@ -297,27 +338,33 @@ def get_test_performance(horizon):
         metrics = item["optimized_test"]
 
         accuracy = round(
-            metrics["accuracy"] * 100, 2
+            metrics["accuracy"] * 100,
+            2
         )
 
         if accuracy >= 70:
+
             reliability = "Moderate performance"
 
         elif accuracy >= 55:
+
             reliability = "Limited performance"
 
         else:
+
             reliability = "Experimental forecast"
 
         return {
             "test_accuracy": accuracy,
 
             "macro_f1": round(
-                metrics["macro_f1"] * 100, 2
+                metrics["macro_f1"] * 100,
+                2
             ),
 
             "rainy_recall": round(
-                metrics["rainy_recall"] * 100, 2
+                metrics["rainy_recall"] * 100,
+                2
             ),
 
             "test_records": item["test_records"],
@@ -333,12 +380,18 @@ def get_test_performance(horizon):
             )
         }
 
-    except (OSError, ValueError, KeyError, TypeError):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError
+    ):
 
         return None
-    
+
+
 # ==========================================
-# 4. GENERATE HYBRID FORECAST
+# 5. GENERATE HYBRID FORECAST
 # ==========================================
 
 def predict_horizon(
@@ -353,14 +406,15 @@ def predict_horizon(
 
     features = bundle["features"]
 
-    labels = bundle["labels"]
+    labels = list(bundle["labels"])
 
     medians = bundle.get("medians")
 
     config = bundle["optimization"]
 
     missing = [
-        feature for feature in features
+        feature
+        for feature in features
         if feature not in latest.columns
     ]
 
@@ -389,18 +443,27 @@ def predict_horizon(
             "Incomplete forecast input features."
         )
 
-    raw_probabilities = (
-        model.predict_proba(X)[0]
+    # Limit numerical-library CPU threads.
+
+    with threadpool_limits(limits=1):
+
+        raw_probabilities = (
+            model.predict_proba(X)[0]
+        )
+
+    model_classes = list(model.classes_)
+
+    probabilities = np.array(
+        [
+            raw_probabilities[
+                model_classes.index(label)
+            ]
+            for label in labels
+        ],
+        dtype=np.float32
     )
 
-    probabilities = np.array([
-        raw_probabilities[
-            list(model.classes_).index(label)
-        ]
-        for label in labels
-    ], dtype=np.float32)
-
-    # Persistence probabilities
+    # Persistence probabilities.
 
     persistence = np.zeros(
         len(labels),
@@ -418,9 +481,11 @@ def predict_horizon(
         labels.index(current_label)
     ] = 1.0
 
-    weight = config["persistence_weight"]
+    weight = float(
+        config["persistence_weight"]
+    )
 
-    # Hybrid combination
+    # Hybrid ML combination.
 
     probabilities = (
         (1 - weight) * probabilities
@@ -440,7 +505,9 @@ def predict_horizon(
         / max(probabilities.sum(), 1e-12)
     )
 
-    index = int(np.argmax(probabilities))
+    index = int(
+        np.argmax(probabilities)
+    )
 
     predicted = labels[index]
 
@@ -451,39 +518,64 @@ def predict_horizon(
         + pd.Timedelta(hours=horizon)
     )
 
-    return {
-        
-    "horizon": horizon,
+    result = {
 
-    "test_performance": get_test_performance(
-        horizon
-    ),
+        "horizon": int(horizon),
 
-    "forecast_time": target_time.isoformat(),
-        "prediction": predicted,
+        "test_performance": get_test_performance(
+            horizon
+        ),
+
+        "forecast_time": target_time.isoformat(),
+
+        "prediction": str(predicted),
+
         "model_score": round(
             float(probabilities[index]) * 100,
             2
         ),
-        "algorithm": bundle["algorithm"],
+
+        "algorithm": str(bundle["algorithm"]),
+
         "persistence_weight": weight,
+
         "class_scores": {
-            label: round(
+
+            str(label): round(
                 float(probabilities[i]) * 100,
                 2
             )
+
             for i, label in enumerate(labels)
         }
     }
 
+    # Release references to the loaded model.
+
+    del model
+    del bundle
+    del X
+    del raw_probabilities
+    del probabilities
+    del persistence
+
+    return result
+
 
 # ==========================================
-# 5. GENERATE ALL FUTURE FORECASTS
+# 6. GENERATE ALL FUTURE FORECASTS
 # ==========================================
 
 def generate_future_forecast(city):
 
     history = get_weather_history(city)
+
+    history_records = len(history)
+
+    print(
+        "[FEATURES] Generating forecast features",
+        flush=True
+    )
 
     engineered = generate_features(
         history,
@@ -502,33 +594,79 @@ def generate_future_forecast(city):
 
     issue_time = latest["time"].iloc[0]
 
+    # Release unnecessary DataFrames.
+
+    del history
+    del engineered
+
+    gc.collect()
+
     forecasts = []
+
+    # Load and predict one model at a time.
 
     for horizon in HORIZONS:
 
-        result = predict_horizon(
-            latest,
-            current_label,
-            horizon
+        print(
+            f"[PREDICTION] Starting {horizon}h",
+            flush=True
         )
 
-        forecasts.append(result)
+        try:
+
+            result = predict_horizon(
+                latest,
+                current_label,
+                horizon
+            )
+
+            # Append only once per horizon.
+
+            forecasts.append(result)
+
+            print(
+                f"[PREDICTION] Completed {horizon}h",
+                flush=True
+            )
+
+        finally:
+
+            gc.collect()
+
+            print(
+                f"[MEMORY] Cleanup after {horizon}h",
+                flush=True
+            )
+
+    del latest
+
+    gc.collect()
 
     return {
+
         "city": city,
+
         "timezone": TIMEZONE,
+
         "generated_at": (
             pd.Timestamp.now(tz=TIMEZONE)
             .isoformat()
         ),
+
         "forecast_issue_time": (
             issue_time.isoformat()
         ),
+
         "current_condition": current_label,
+
         "current_weather_code": weather_code,
-        "history_records": len(history),
+
+        "history_records": history_records,
+
         "forecast_type": "Hybrid ML Forecast",
+
         "forecasts": forecasts,
+
         "note": (
             "Experimental forecasts using "
             "current and historical hourly "
@@ -536,8 +674,10 @@ def generate_future_forecast(city):
             "are not calibrated probabilities."
         )
     }
+
+
 # ==========================================
-# CACHED FUTURE FORECAST
+# 7. CACHED FUTURE FORECAST
 # ==========================================
 
 def get_future_forecast(city):
@@ -557,6 +697,8 @@ def get_future_forecast(city):
             .isoformat()
         )
 
+        # Check previously generated predictions.
+
         with CACHE_LOCK:
 
             cached = FORECAST_CACHE.get(city)
@@ -569,11 +711,15 @@ def get_future_forecast(city):
                 )
 
                 same_hour = (
-                    cached["result"]["forecast_issue_time"]
-                    == current_hour
+                    cached["result"][
+                        "forecast_issue_time"
+                    ] == current_hour
                 )
 
-                if age < CACHE_DURATION and same_hour:
+                if (
+                    age < CACHE_DURATION
+                    and same_hour
+                ):
 
                     result = deepcopy(
                         cached["result"]
@@ -582,7 +728,8 @@ def get_future_forecast(city):
                     result["cached"] = True
 
                     result["cache_age_seconds"] = round(
-                        age, 2
+                        age,
+                        2
                     )
 
                     print(
@@ -592,8 +739,6 @@ def get_future_forecast(city):
 
                     return result
 
-        # Generate fresh predictions.
-
         print(
             f"[FORECAST] Generating predictions for {city}",
             flush=True
@@ -601,7 +746,13 @@ def get_future_forecast(city):
 
         start = time.perf_counter()
 
-        result = generate_future_forecast(city)
+        # Prevent simultaneous large model loading.
+
+        with PREDICTION_LOCK:
+
+            result = generate_future_forecast(
+                city
+            )
 
         elapsed = round(
             time.perf_counter() - start,
@@ -614,12 +765,14 @@ def get_future_forecast(city):
 
         result["execution_time_seconds"] = elapsed
 
-        # Store successful predictions.
+        # Store only completed prediction results.
 
         with CACHE_LOCK:
 
             FORECAST_CACHE[city] = {
+
                 "saved_at": time.monotonic(),
+
                 "result": deepcopy(result)
             }
 
@@ -631,13 +784,15 @@ def get_future_forecast(city):
 
         return result
 
+
 # ==========================================
-# 6. TERMINAL TEST
+# 8. TERMINAL TEST
 # ==========================================
 
 if __name__ == "__main__":
 
     import sys
+    import traceback
 
     city = (
         sys.argv[1]
@@ -655,7 +810,10 @@ if __name__ == "__main__":
 
         result = get_future_forecast(city)
 
-        print("\nCity:", result["city"])
+        print(
+            "\nCity:",
+            result["city"]
+        )
 
         print(
             "Current condition:",
@@ -670,6 +828,12 @@ if __name__ == "__main__":
         print(
             "History records:",
             result["history_records"]
+        )
+
+        print(
+            "Execution time:",
+            result["execution_time_seconds"],
+            "seconds"
         )
 
         print("\nFUTURE WEATHER FORECASTS")
@@ -709,10 +873,25 @@ if __name__ == "__main__":
                 item["class_scores"]
             )
 
+            print(
+                "Test performance:",
+                item["test_performance"]
+            )
+
         print("\nLIVE FORECAST TEST COMPLETED!")
 
     except Exception as error:
 
-        print("\nERROR:", error)
+        print(
+            "\nERROR TYPE:",
+            type(error).__name__
+        )
+
+        print(
+            "ERROR MESSAGE:",
+            str(error)
+        )
+
+        traceback.print_exc()
 
         sys.exit(1)
